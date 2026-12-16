@@ -262,3 +262,166 @@ class TestRecipeNameSearch:
         assert "recipes" in data
         assert "pagination" in data
         assert data["pagination"]["total_count"] == 0  # Unlikely to match anything
+
+
+class TestRecipeNameSearchSimilarityRanking:
+    """Verify PostgreSQL similarity ranking for cocktail name searches."""
+
+    async def test_exact_and_closer_name_matches_rank_above_longer_variants(
+        self, test_client_with_data, db_with_test_data
+    ):
+        client, _ = test_client_with_data
+        with db_with_test_data.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO recipes (name, instructions)
+                VALUES
+                    ('Black Manhattan', 'Stir with ice'),
+                    ('Reverse Black Manhattan', 'Stir with ice'),
+                    ('Dry Manhattan', 'Stir with ice'),
+                    ('Manhattan', 'Stir with ice')
+                """
+            )
+        db_with_test_data.commit()
+
+        response = await client.get("/recipes/search?q=Manhattan")
+        assert response.status_code == 200
+        names = [r["name"] for r in response.json()["recipes"]]
+
+        assert names == [
+            "Manhattan",
+            "Dry Manhattan",
+            "Black Manhattan",
+            "Reverse Black Manhattan",
+        ]
+
+    async def test_partial_query_ranks_closer_match_first(
+        self, test_client_with_data, db_with_test_data
+    ):
+        client, _ = test_client_with_data
+        with db_with_test_data.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO recipes (name, instructions)
+                VALUES
+                    ('Black Manhattan', 'Stir with ice'),
+                    ('Manhattan', 'Stir with ice')
+                """
+            )
+        db_with_test_data.commit()
+
+        response = await client.get("/recipes/search?q=manhat")
+        assert response.status_code == 200
+        names = [r["name"] for r in response.json()["recipes"]]
+
+        assert names == ["Manhattan", "Black Manhattan"]
+
+    async def test_accent_insensitive_exact_match_ranks_first(
+        self, test_client_with_data, db_with_test_data
+    ):
+        client, _ = test_client_with_data
+        with db_with_test_data.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO recipes (name, instructions)
+                VALUES
+                    ('Frozen Piña Colada', 'Blend with ice'),
+                    ('Piña Colada', 'Shake with ice')
+                """
+            )
+        db_with_test_data.commit()
+
+        response = await client.get("/recipes/search?q=pina%20colada")
+        assert response.status_code == 200
+        names = [r["name"] for r in response.json()["recipes"]]
+
+        assert names == ["Piña Colada", "Frozen Piña Colada"]
+
+    async def test_keyset_and_offset_pagination_preserve_similarity_order_with_ties(
+        self, test_client_with_data, db_with_test_data
+    ):
+        client, _ = test_client_with_data
+        with db_with_test_data.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO recipes (name, instructions)
+                VALUES
+                    ('Wet Manhattan', 'Stir with ice'),
+                    ('Black Manhattan', 'Stir with ice'),
+                    ('Dry Manhattan', 'Stir with ice'),
+                    ('Perfect Manhattan', 'Stir with ice'),
+                    ('Manhattan', 'Stir with ice')
+                """
+            )
+        db_with_test_data.commit()
+
+        expected = [
+            "Manhattan",
+            "Dry Manhattan",
+            "Wet Manhattan",
+            "Black Manhattan",
+            "Perfect Manhattan",
+        ]
+
+        # Walk cursor pagination 2 items at a time (splits the Dry/Wet tie across pages)
+        cursor_names = []
+        cursor = None
+        while True:
+            url = "/recipes/search?q=Manhattan&limit=2"
+            if cursor:
+                url += f"&cursor={cursor}"
+            resp = await client.get(url)
+            assert resp.status_code == 200
+            body = resp.json()
+            cursor_names.extend(r["name"] for r in body["recipes"])
+            if not body["pagination"]["has_next"]:
+                break
+            cursor = body["pagination"]["next_cursor"]
+            assert cursor is not None
+
+        assert cursor_names == expected
+
+        # Walk offset pagination 2 items at a time
+        offset_names = []
+        for page in (1, 2, 3):
+            resp = await client.get(f"/recipes/search?q=Manhattan&page={page}&limit=2")
+            assert resp.status_code == 200
+            offset_names.extend(r["name"] for r in resp.json()["recipes"])
+
+        assert offset_names == expected
+
+    async def test_explicit_non_default_sorts_still_apply_with_name_query(
+        self, test_client_with_data, db_with_test_data
+    ):
+        client, _ = test_client_with_data
+        with db_with_test_data.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO recipes (name, instructions, avg_rating)
+                VALUES
+                    ('Black Manhattan', 'Stir with ice', 4.9),
+                    ('Manhattan', 'Stir with ice', 3.5),
+                    ('Perfect Manhattan', 'Stir with ice', 4.2)
+                """
+            )
+        db_with_test_data.commit()
+
+        desc_resp = await client.get(
+            "/recipes/search?q=Manhattan&sort_by=name&sort_order=desc"
+        )
+        assert desc_resp.status_code == 200
+        assert [r["name"] for r in desc_resp.json()["recipes"]] == [
+            "Perfect Manhattan",
+            "Manhattan",
+            "Black Manhattan",
+        ]
+
+        rating_resp = await client.get(
+            "/recipes/search?q=Manhattan&sort_by=avg_rating&sort_order=desc"
+        )
+        assert rating_resp.status_code == 200
+        assert [r["name"] for r in rating_resp.json()["recipes"]] == [
+            "Black Manhattan",
+            "Perfect Manhattan",
+            "Manhattan",
+        ]
