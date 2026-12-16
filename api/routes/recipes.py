@@ -65,7 +65,10 @@ def search_recipes(
     limit: int = Query(20, ge=1, le=1000, description="Number of items per page"),
     sort_by: str = Query(
         "name",
-        description="Sort field: name, created_at, avg_rating, rating_count, random",
+        description=(
+            "Sort field: name, created_at, avg_rating, rating_count, random. "
+            "With q and sort_by='name' (asc), results rank by similarity to q first."
+        ),
     ),
     sort_order: str = Query("asc", description="Sort order: asc, desc"),
     cursor: str | None = Query(None, description="Cursor for pagination"),
@@ -220,7 +223,10 @@ def search_recipes_authenticated(
     limit: int = Query(20, ge=1, le=1000, description="Number of items per page"),
     sort_by: str = Query(
         "name",
-        description="Sort field: name, created_at, avg_rating, rating_count, random",
+        description=(
+            "Sort field: name, created_at, avg_rating, rating_count, random. "
+            "With q and sort_by='name' (asc), results rank by similarity to q first."
+        ),
     ),
     sort_order: str = Query("asc", description="Sort order: asc, desc"),
     cursor: str | None = Query(None, description="Cursor for pagination"),

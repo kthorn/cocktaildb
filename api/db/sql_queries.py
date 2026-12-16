@@ -186,6 +186,21 @@ ABV_FILTER_CONDITIONS = """
         AND (%(max_abv)s IS NULL OR rab.display_low <= %(max_abv)s)"""
 
 
+# Whole-name similarity score for ranking name searches. Exact matches
+# (ignoring case, accents, and outer whitespace) score 2.0 so they always
+# outrank trigram ties caused by punctuation (e.g. "Old-Fashioned" vs
+# "Old Fashioned"); all other matches use pg_trgm similarity in [0.0, 1.0].
+# Cast to double precision so keyset cursors round-trip bit-exactly.
+NAME_SIMILARITY_EXPR = """CASE
+                WHEN lower(unaccent(btrim(r.name::text))) = lower(unaccent(btrim(%(search_query)s)))
+                    THEN 2.0::double precision
+                ELSE similarity(
+                    lower(unaccent(btrim(r.name::text))),
+                    lower(unaccent(btrim(%(search_query)s)))
+                )::double precision
+            END"""
+
+
 def build_search_recipes_paginated_sql(
     must_conditions: list[str],
     must_not_conditions: list[str],
@@ -196,6 +211,7 @@ def build_search_recipes_paginated_sql(
     rating_type: str = "average",
     ignore_minor: bool = False,
     abv_filter: bool = False,
+    rank_by_similarity: bool = False,
 ) -> str:
     """Build the paginated search SQL with optional ingredient filtering"""
     # Determine which rating field to use for filtering
@@ -204,8 +220,17 @@ def build_search_recipes_paginated_sql(
     sort_expr = sort_spec.expression
     sort_direction = sort_spec.direction
     sort_expr_sr = sort_expr.replace("r.", "sr.")
+    use_similarity = rank_by_similarity and sort_by != "random"
+    similarity_select = (
+        f",\n            {NAME_SIMILARITY_EXPR} AS similarity_score"
+        if use_similarity
+        else ""
+    )
+    similarity_select_sr = (
+        "\n            sr.similarity_score," if use_similarity else ""
+    )
 
-    base_sql = """
+    base_sql = f"""
     WITH search_results AS (
         SELECT
             r.id, r.name, r.instructions, r.description, r.image_url,
@@ -213,7 +238,7 @@ def build_search_recipes_paginated_sql(
             r.created_at,
             STRING_AGG(CASE WHEN t.created_by IS NULL THEN t.id || '|||' || t.name ELSE NULL END, ':::') AS public_tags_data,
             STRING_AGG(CASE WHEN t.created_by = %(cognito_user_id)s THEN t.id || '|||' || t.name ELSE NULL END, ':::') AS private_tags_data,
-            ur.rating AS user_rating
+            ur.rating AS user_rating{similarity_select}
         FROM
             recipes r
         LEFT JOIN
@@ -260,10 +285,18 @@ def build_search_recipes_paginated_sql(
             r.created_at,
             ur.rating"""
 
-    # Handle random sorting separately
+    # Handle random and similarity sorting separately
     if sort_by == "random":
         base_sql += """
         ORDER BY RANDOM()
+        LIMIT %(limit)s OFFSET %(offset)s
+    ),"""
+    elif use_similarity:
+        base_sql += """
+        ORDER BY
+            similarity_score DESC,
+            r.name ASC,
+            r.id ASC
         LIMIT %(limit)s OFFSET %(offset)s
     ),"""
     else:
@@ -274,12 +307,12 @@ def build_search_recipes_paginated_sql(
         LIMIT %(limit)s OFFSET %(offset)s
     ),"""
 
-    base_sql += """
+    base_sql += f"""
     paginated_with_ingredients AS (
         SELECT
             sr.id, sr.name, sr.instructions, sr.description, sr.image_url,
             sr.source, sr.source_url, sr.avg_rating, sr.rating_count, sr.created_by,
-            sr.public_tags_data, sr.private_tags_data, sr.user_rating,
+            sr.public_tags_data, sr.private_tags_data, sr.user_rating,{similarity_select_sr}
             ri.id as recipe_ingredient_id, ri.amount, ri.ingredient_id, i.name as ingredient_name,
             ri.unit_id, u.name as unit_name, u.abbreviation as unit_abbreviation,
             i.path as ingredient_path, u.conversion_to_ml
@@ -292,10 +325,21 @@ def build_search_recipes_paginated_sql(
         LEFT JOIN
             units u ON ri.unit_id = u.id"""
 
-    # Handle random sorting for ingredient ordering
+    # Handle random and similarity sorting for ingredient ordering
     if sort_by == "random":
         base_sql += """
         ORDER BY
+            sr.id ASC,
+            COALESCE(ri.amount * u.conversion_to_ml, 0) DESC,
+            ri.id ASC
+    )
+    SELECT * FROM paginated_with_ingredients
+    """
+    elif use_similarity:
+        base_sql += """
+        ORDER BY
+            sr.similarity_score DESC,
+            sr.name ASC,
             sr.id ASC,
             COALESCE(ri.amount * u.conversion_to_ml, 0) DESC,
             ri.id ASC
@@ -331,13 +375,54 @@ def build_search_recipes_keyset_sql(
     rating_type: str = "average",
     ignore_minor: bool = False,
     abv_filter: bool = False,
+    rank_by_similarity: bool = False,
 ) -> str:
     """Build the paginated search SQL using keyset (cursor) pagination."""
     rating_field = "r.avg_rating" if rating_type == "average" else "ur.rating"
     sort_spec = build_recipe_sort_spec(sort_by, sort_order)
-    sort_expr = sort_spec.expression
+    sort_expr = NAME_SIMILARITY_EXPR if rank_by_similarity else sort_spec.expression
     sort_direction = sort_spec.direction
     cursor_operator = "<" if sort_order == "desc" else ">"
+
+    if rank_by_similarity:
+        cursor_condition = f"""
+        AND
+            (
+                %(cursor_sort)s IS NULL
+                OR ({sort_expr} < %(cursor_sort)s::double precision)
+                OR ({sort_expr} = %(cursor_sort)s::double precision AND r.name > %(cursor_name)s)
+                OR ({sort_expr} = %(cursor_sort)s::double precision AND r.name = %(cursor_name)s AND r.id > %(cursor_id)s)
+            )"""
+        inner_order_by = """
+        ORDER BY
+            sort_value DESC,
+            r.name ASC,
+            r.id ASC"""
+        outer_order_by = """
+        ORDER BY
+            sr.sort_value DESC,
+            sr.name ASC,
+            sr.id ASC,
+            COALESCE(ri.amount * u.conversion_to_ml, 0) DESC,
+            ri.id ASC"""
+    else:
+        cursor_condition = f"""
+        AND
+            (
+                %(cursor_sort)s IS NULL
+                OR ({sort_expr} {cursor_operator} %(cursor_sort)s)
+                OR ({sort_expr} = %(cursor_sort)s AND r.id {cursor_operator} %(cursor_id)s)
+            )"""
+        inner_order_by = f"""
+        ORDER BY
+            sort_value {sort_direction},
+            r.id {sort_direction}"""
+        outer_order_by = f"""
+        ORDER BY
+            sr.sort_value {sort_direction},
+            sr.id {sort_direction},
+            COALESCE(ri.amount * u.conversion_to_ml, 0) DESC,
+            ri.id ASC"""
 
     base_sql = f"""
     WITH search_results AS (
@@ -366,13 +451,7 @@ def build_search_recipes_keyset_sql(
         AND
             (%(min_rating)s IS NULL OR COALESCE({rating_field}, 0) >= %(min_rating)s)
         AND
-            (%(max_rating)s IS NULL OR COALESCE({rating_field}, 0) <= %(max_rating)s)
-        AND
-            (
-                %(cursor_sort)s IS NULL
-                OR ({sort_expr} {cursor_operator} %(cursor_sort)s)
-                OR ({sort_expr} = %(cursor_sort)s AND r.id {cursor_operator} %(cursor_id)s)
-            )"""
+            (%(max_rating)s IS NULL OR COALESCE({rating_field}, 0) <= %(max_rating)s){cursor_condition}"""
     if abv_filter:
         base_sql += ABV_FILTER_CONDITIONS
 
@@ -395,10 +474,7 @@ def build_search_recipes_keyset_sql(
             r.id, r.name, r.instructions, r.description, r.image_url,
             r.source, r.source_url, r.avg_rating, r.rating_count, r.created_by,
             r.created_at,
-            ur.rating
-        ORDER BY
-            sort_value {sort_direction},
-            r.id {sort_direction}
+            ur.rating{inner_order_by}
         LIMIT %(limit_plus_one)s
     ),
     paginated_with_ingredients AS (
@@ -417,12 +493,7 @@ def build_search_recipes_keyset_sql(
         LEFT JOIN
             ingredients i ON ri.ingredient_id = i.id
         LEFT JOIN
-            units u ON ri.unit_id = u.id
-        ORDER BY
-            sr.sort_value {sort_direction},
-            sr.id {sort_direction},
-            COALESCE(ri.amount * u.conversion_to_ml, 0) DESC,
-            ri.id ASC
+            units u ON ri.unit_id = u.id{outer_order_by}
     )
     SELECT * FROM paginated_with_ingredients
     """

@@ -1,6 +1,7 @@
 import base64
 import json
 import logging
+import math
 import os
 from collections.abc import Iterable
 from datetime import datetime
@@ -2077,7 +2078,18 @@ class Database(GroupInventoryMixin):
             )
 
             # Build query parameters
-            search_query = search_params.get("q")
+            raw_search_query = search_params.get("q")
+            search_query = (
+                raw_search_query.strip()
+                if isinstance(raw_search_query, str) and raw_search_query.strip()
+                else raw_search_query
+            )
+            rank_by_similarity = (
+                isinstance(search_query, str)
+                and bool(search_query.strip())
+                and sort_by == "name"
+                and sort_order == "asc"
+            )
             query_params = {
                 "search_query": search_query,
                 "search_query_with_wildcards": f"%{search_query}%"
@@ -2103,11 +2115,15 @@ class Database(GroupInventoryMixin):
                 query_params["limit"] = limit + 1
             cursor_payload = None
             if use_keyset and cursor:
-                cursor_payload = self._decode_search_cursor(cursor, sort_by, sort_order)
+                cursor_payload = self._decode_search_cursor(
+                    cursor, sort_by, sort_order, similarity=rank_by_similarity
+                )
                 query_params["cursor_sort"] = cursor_payload["sort_value"]
+                query_params["cursor_name"] = cursor_payload.get("name")
                 query_params["cursor_id"] = cursor_payload["id"]
             else:
                 query_params["cursor_sort"] = None
+                query_params["cursor_name"] = None
                 query_params["cursor_id"] = None
             if use_keyset:
                 query_params["limit_plus_one"] = limit + 1
@@ -2243,6 +2259,7 @@ class Database(GroupInventoryMixin):
                     rating_type,
                     ignore_minor=bool(search_params.get("ignore_minor")),
                     abv_filter=abv_filter,
+                    rank_by_similarity=rank_by_similarity,
                 )
             else:
                 paginated_sql = build_search_recipes_paginated_sql(
@@ -2255,6 +2272,7 @@ class Database(GroupInventoryMixin):
                     rating_type,
                     ignore_minor=bool(search_params.get("ignore_minor")),
                     abv_filter=abv_filter,
+                    rank_by_similarity=rank_by_similarity,
                 )
             # Get paginated results
             rows = cast(
@@ -2369,7 +2387,12 @@ class Database(GroupInventoryMixin):
                     last_recipe = result[-1]
                     sort_value = last_recipe.get("_sort_value")
                     next_cursor = self._encode_search_cursor(
-                        sort_by, sort_order, sort_value, last_recipe["id"]
+                        sort_by,
+                        sort_order,
+                        sort_value,
+                        last_recipe["id"],
+                        similarity=rank_by_similarity,
+                        recipe_name=last_recipe["name"] if rank_by_similarity else None,
                     )
                 for recipe in result:
                     recipe.pop("_sort_value", None)
@@ -2391,7 +2414,14 @@ class Database(GroupInventoryMixin):
             raise
 
     def _encode_search_cursor(
-        self, sort_by: str, sort_order: str, sort_value: Any, recipe_id: int
+        self,
+        sort_by: str,
+        sort_order: str,
+        sort_value: Any,
+        recipe_id: int,
+        *,
+        similarity: bool = False,
+        recipe_name: str | None = None,
     ) -> str:
         if isinstance(sort_value, datetime):
             sort_value = sort_value.isoformat()
@@ -2401,13 +2431,21 @@ class Database(GroupInventoryMixin):
             "sort_value": sort_value,
             "id": recipe_id,
         }
+        if similarity:
+            payload["similarity"] = True
+            payload["name"] = recipe_name
         encoded = base64.urlsafe_b64encode(
             json.dumps(payload, separators=(",", ":")).encode("utf-8")
         ).decode("ascii")
         return encoded
 
     def _decode_search_cursor(
-        self, cursor: str, sort_by: str, sort_order: str
+        self,
+        cursor: str,
+        sort_by: str,
+        sort_order: str,
+        *,
+        similarity: bool = False,
     ) -> dict[str, Any]:
         try:
             padding = "=" * (-len(cursor) % 4)
@@ -2416,7 +2454,11 @@ class Database(GroupInventoryMixin):
         except (ValueError, json.JSONDecodeError) as exc:
             raise ValidationException("Invalid cursor value") from exc
 
-        if payload.get("sort_by") != sort_by or payload.get("sort_order") != sort_order:
+        if (
+            payload.get("sort_by") != sort_by
+            or payload.get("sort_order") != sort_order
+            or bool(payload.get("similarity", False)) != similarity
+        ):
             raise ValidationException("Cursor does not match current sort parameters")
 
         sort_value = payload.get("sort_value")
@@ -2429,6 +2471,22 @@ class Database(GroupInventoryMixin):
         cursor_id = payload.get("id")
         if cursor_id is None:
             raise ValidationException("Cursor is missing required fields")
+
+        if similarity:
+            if (
+                not isinstance(sort_value, (int, float))
+                or isinstance(sort_value, bool)
+                or not math.isfinite(sort_value)
+            ):
+                raise ValidationException("Invalid cursor similarity score")
+            cursor_name = payload.get("name")
+            if not isinstance(cursor_name, str):
+                raise ValidationException("Cursor is missing required fields")
+            return {
+                "sort_value": float(sort_value),
+                "name": cursor_name,
+                "id": cursor_id,
+            }
 
         return {"sort_value": sort_value, "id": cursor_id}
 
