@@ -440,7 +440,7 @@ For a non-migration failure, fix the reported problem and rerun the routine depl
 
 ---
 
-## 7. DNS Management
+## 7. DNS & Cognito Email (SES)
 
 The apex A record (`DomainRecordSet`, pointing at `EC2ElasticIP`) and the auth subdomain record are managed by `template.yaml`; change them through a CloudFormation stack update rather than editing Route 53 directly.
 
@@ -448,6 +448,61 @@ The apex A record (`DomainRecordSet`, pointing at `EC2ElasticIP`) and the auth s
 
 ```bash
 dig +short mixology.tools
+```
+
+### Cognito Email Rollout (Two-Step SES Setup)
+
+`template.yaml` configures Cognito verification links (`CONFIRM_WITH_LINK`), CloudWatch `userNotification` error logging (`/aws/vendedlogs/cocktaildb-<env>-cognito-notifications`), and (for prod) the Amazon SES domain identity for `mixology.tools` plus its Route 53 DKIM, custom MAIL FROM (`mail.mixology.tools`), SPF, and DMARC records.
+
+Do **not** set `UseSesEmail=true` while the AWS account is still in the SES sandbox—SES sandbox rejects emails to unverified recipients.
+
+1. **Deploy DNS + link verification + logging (keeps `COGNITO_DEFAULT`):**
+
+   ```bash
+   aws cloudformation deploy \
+     --template-file template.yaml \
+     --stack-name cocktaildb-prod \
+     --no-fail-on-empty-changeset \
+     --parameter-overrides \
+       Environment=prod \
+       DomainName=mixology.tools \
+       HostedZoneId=Z098387725SH34NHYBQWI \
+       EC2ElasticIP=54.208.125.45 \
+       AuthCertificateArn=arn:aws:acm:us-east-1:732940910135:certificate/ef4e8b26-0806-4d73-80a1-682201322d1f \
+       UserPoolName=CocktailDB-UserPool-prod-v2 \
+       ManageBackupBucketPolicy=true \
+       EnableBackupBucketCors=true \
+       UseSesEmail=false
+   ```
+
+2. **Verify domain status and request SES production access:**
+
+   ```bash
+   aws sesv2 get-email-identity --email-identity mixology.tools \
+     --query '{Verified:VerifiedForSendingStatus,Dkim:DkimAttributes.Status,MailFrom:MailFromAttributes.MailFromDomainStatus}'
+   aws sesv2 get-account --query ProductionAccessEnabled
+   ```
+
+   Once `Verified` is `true`, request production access in **AWS Console -> Amazon SES (us-east-1) -> Account dashboard**.
+
+3. **Switch Cognito to SES (`Mixology Tools <noreply@mixology.tools>`):**
+
+   After `ProductionAccessEnabled` returns `true`, re-run step 1 with `UseSesEmail=true`.
+
+### Cognito Troubleshooting
+
+```bash
+# Check Cognito email delivery error logs
+aws logs filter-log-events \
+  --log-group-name /aws/vendedlogs/cocktaildb-prod-cognito-notifications \
+  --limit 20
+
+# Manually confirm a user and mark email verified (so Forgot Password works)
+USER_POOL_ID=$(aws cloudformation describe-stacks --stack-name cocktaildb-prod \
+  --query "Stacks[0].Outputs[?OutputKey=='UserPoolId'].OutputValue" --output text)
+aws cognito-idp admin-confirm-sign-up --user-pool-id "$USER_POOL_ID" --username <username>
+aws cognito-idp admin-update-user-attributes --user-pool-id "$USER_POOL_ID" --username <username> \
+  --user-attributes Name=email_verified,Value=true
 ```
 
 ---
