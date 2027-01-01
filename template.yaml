@@ -50,6 +50,13 @@ Parameters:
             - 'true'
             - 'false'
         Description: Whether this stack should manage backup bucket CORS settings.
+    UseSesEmail:
+        Type: String
+        Default: 'false'
+        AllowedValues:
+            - 'true'
+            - 'false'
+        Description: Send Cognito emails via Amazon SES instead of COGNITO_DEFAULT. Enable only after SES domain verification succeeds and SES production access is approved.
     CognitoAdvancedSecurity:
         Type: String
         Default: 'OFF'
@@ -84,7 +91,10 @@ Conditions:
     ManageAuthResourcesEnabled: !Equals [!Ref ManageAuthResources, 'true']
     ManageBackupBucketPolicyEnabled: !Equals [!Ref ManageBackupBucketPolicy, 'true']
     EnableBackupBucketCorsEnabled: !Equals [!Ref EnableBackupBucketCors, 'true']
+    UseSesEmailEnabled: !Equals [!Ref UseSesEmail, 'true']
+    HasHostedZoneId: !Not [!Equals [!Ref HostedZoneId, '']]
     CreateAuthResources: !And [!Condition IsProdEnvironment, !Condition ManageAuthResourcesEnabled]
+    CreateSesResources: !And [!Condition IsProdEnvironment, !Condition HasHostedZoneId]
 
 Resources:
     # =============================================================================
@@ -216,6 +226,42 @@ Resources:
                     RequireUppercase: false
             UserPoolAddOns:
                 AdvancedSecurityMode: !Ref CognitoAdvancedSecurity
+            EmailConfiguration: !If
+                - UseSesEmailEnabled
+                - EmailSendingAccount: DEVELOPER
+                  SourceArn: !Sub 'arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/${DomainName}'
+                  From: !Sub 'Mixology Tools <noreply@${DomainName}>'
+                - EmailSendingAccount: COGNITO_DEFAULT
+            VerificationMessageTemplate: !If
+                - UseSesEmailEnabled
+                - DefaultEmailOption: CONFIRM_WITH_LINK
+                  EmailSubjectByLink: Verify your Mixology Tools account
+                  EmailMessageByLink: 'Click the link below to verify your email address for Mixology Tools: {##Verify Email##}'
+                - DefaultEmailOption: CONFIRM_WITH_LINK
+
+    CognitoNotificationLogGroup:
+        Type: AWS::Logs::LogGroup
+        Properties:
+            LogGroupName: !Sub '/aws/vendedlogs/cocktaildb-${Environment}-cognito-notifications'
+            RetentionInDays: 30
+
+    CognitoNotificationLogGroupPolicy:
+        Type: AWS::Logs::ResourcePolicy
+        Properties:
+            PolicyName: !Sub 'cocktaildb-${Environment}-cognito-log-delivery'
+            PolicyDocument: !Sub >-
+                {"Version":"2012-10-17","Statement":[{"Sid":"CognitoUserNotificationLogs","Effect":"Allow","Principal":{"Service":"delivery.logs.amazonaws.com"},"Action":["logs:CreateLogStream","logs:PutLogEvents"],"Resource":"arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${CognitoNotificationLogGroup}:*","Condition":{"StringEquals":{"aws:SourceAccount":"${AWS::AccountId}"},"ArnLike":{"aws:SourceArn":"arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:*"}}}]}
+
+    CognitoLogDeliveryConfiguration:
+        Type: AWS::Cognito::LogDeliveryConfiguration
+        DependsOn: CognitoNotificationLogGroupPolicy
+        Properties:
+            UserPoolId: !Ref CognitoUserPoolV3
+            LogConfigurations:
+                - EventSource: userNotification
+                  LogLevel: ERROR
+                  CloudWatchLogsConfiguration:
+                      LogGroupArn: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${CognitoNotificationLogGroup}'
 
     CognitoUserPoolV3Client:
         Type: AWS::Cognito::UserPoolClient
@@ -404,6 +450,60 @@ Resources:
                 HostedZoneId: Z2FDTNDATAQYW2
                 EvaluateTargetHealth: false
 
+    # =============================================================================
+    # SES - Domain Identity and DNS Records (prod only)
+    # =============================================================================
+
+    SesEmailIdentity:
+        Type: AWS::SES::EmailIdentity
+        Condition: CreateSesResources
+        DeletionPolicy: Retain
+        UpdateReplacePolicy: Retain
+        Properties:
+            EmailIdentity: !Ref DomainName
+            DkimAttributes:
+                SigningEnabled: true
+            MailFromAttributes:
+                MailFromDomain: !Sub 'mail.${DomainName}'
+                BehaviorOnMxFailure: USE_DEFAULT_VALUE
+
+    SesDnsRecords:
+        Type: AWS::Route53::RecordSetGroup
+        Condition: CreateSesResources
+        Properties:
+            HostedZoneId: !Ref HostedZoneId
+            RecordSets:
+                - Name: !GetAtt SesEmailIdentity.DkimDNSTokenName1
+                  Type: CNAME
+                  TTL: 300
+                  ResourceRecords:
+                      - !GetAtt SesEmailIdentity.DkimDNSTokenValue1
+                - Name: !GetAtt SesEmailIdentity.DkimDNSTokenName2
+                  Type: CNAME
+                  TTL: 300
+                  ResourceRecords:
+                      - !GetAtt SesEmailIdentity.DkimDNSTokenValue2
+                - Name: !GetAtt SesEmailIdentity.DkimDNSTokenName3
+                  Type: CNAME
+                  TTL: 300
+                  ResourceRecords:
+                      - !GetAtt SesEmailIdentity.DkimDNSTokenValue3
+                - Name: !Sub 'mail.${DomainName}'
+                  Type: MX
+                  TTL: 300
+                  ResourceRecords:
+                      - !Sub '10 feedback-smtp.${AWS::Region}.amazonses.com'
+                - Name: !Sub 'mail.${DomainName}'
+                  Type: TXT
+                  TTL: 300
+                  ResourceRecords:
+                      - '"v=spf1 include:amazonses.com ~all"'
+                - Name: !Sub '_dmarc.${DomainName}'
+                  Type: TXT
+                  TTL: 300
+                  ResourceRecords:
+                      - '"v=DMARC1; p=none;"'
+
 Outputs:
     # S3 Buckets
     BackupBucketName:
@@ -433,6 +533,14 @@ Outputs:
     EditorGroupName:
         Description: Name of the editor group in Cognito User Pool
         Value: !Ref CognitoEditorGroupV3
+
+    CognitoNotificationLogGroupName:
+        Description: CloudWatch log group for Cognito user notification errors
+        Value: !Ref CognitoNotificationLogGroup
+
+    SesEmailIdentityDomain:
+        Description: Verified SES domain identity (production only)
+        Value: !If [CreateSesResources, !Ref SesEmailIdentity, 'N/A (dev environment)']
 
     # DNS
     CustomDomainURL:
